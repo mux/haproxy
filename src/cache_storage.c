@@ -2020,9 +2020,10 @@ out:
 void cache_expire(struct cache *cache)
 {
 	struct ttl_bucket *ttlb;
-	int i;
+	unsigned int i;
 
-	for (i = 0; i < CACHE_TTL_N_BUCKETS; i++) {
+	for (i = ttl_used_next(cache, 0); i < CACHE_TTL_N_BUCKETS;
+	     i = ttl_used_next(cache, i + 1)) {
 		ttlb = &cache->ttl_buckets[i];
 
 		HA_SPIN_LOCK(CACHE_TTLB_LOCK, &ttlb->lock);
