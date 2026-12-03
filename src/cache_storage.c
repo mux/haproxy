@@ -1680,7 +1680,7 @@ static inline int cache_pool_covers(struct cache *cache,
  */
 static inline int cache_expire_more(const struct cache_reclaim_ctx *rc)
 {
-	return !rc || cache_reclaim_may_act(rc);
+	return rc == NULL || cache_reclaim_may_act(rc);
 }
 
 /* Reclaim an expired prefix until <rc> stops it, adding the segments freed to
@@ -1713,12 +1713,12 @@ static void seg_list_expire(struct cache *cache, struct ttl_bucket *ttlb,
 
 		HA_SPIN_UNLOCK(CACHE_TTLB_LOCK, &ttlb->lock);
 		n_records = seg_unindex(cache, seg);
-		if (rc)
+		if (rc != NULL)
 			cache_reclaim_unit(rc, n_records);
 		status = seg_drain(cache, seg_id);
 		HA_SPIN_LOCK(CACHE_TTLB_LOCK, &ttlb->lock);
 
-		if (status == SEG_RECLAIM_FREED && rc)
+		if (status == SEG_RECLAIM_FREED && rc != NULL)
 			rc->freed += n_segs;
 		_HA_ATOMIC_ADD(&cache->stats.segs_expired, n_segs);
 
@@ -2017,20 +2017,30 @@ out:
 	return NULL;
 }
 
-void cache_expire(struct cache *cache)
+/* Reclaim the expired segments of every TTL bucket until <rc> stops it; NULL
+ * reclaims them all.
+ */
+static void ttl_buckets_expire(struct cache *cache, struct cache_reclaim_ctx *rc)
 {
 	struct ttl_bucket *ttlb;
 	unsigned int i;
 
 	for (i = ttl_used_next(cache, 0); i < CACHE_TTL_N_BUCKETS;
 	     i = ttl_used_next(cache, i + 1)) {
+		if (!cache_expire_more(rc))
+			break;
 		ttlb = &cache->ttl_buckets[i];
 
 		HA_SPIN_LOCK(CACHE_TTLB_LOCK, &ttlb->lock);
-		seg_list_expire(cache, ttlb, &ttlb->prv_segs, NULL);
-		seg_list_expire(cache, ttlb, &ttlb->segs, NULL);
+		seg_list_expire(cache, ttlb, &ttlb->prv_segs, rc);
+		seg_list_expire(cache, ttlb, &ttlb->segs, rc);
 		HA_SPIN_UNLOCK(CACHE_TTLB_LOCK, &ttlb->lock);
 	}
+}
+
+void cache_expire(struct cache *cache)
+{
+	ttl_buckets_expire(cache, NULL);
 }
 
 /* Evict segment <seg_id> of list <l> of bucket <ttlb> whole and account for
@@ -3142,6 +3152,7 @@ struct cache_whandle cache_reserve_with(struct cache *cache, const struct cache_
 	size_t total_len;
 	unsigned int n_free;
 	uint32_t ttl;
+	int expired = 0;
 
 	if (expire <= date.tv_sec)
 		return CACHE_WHANDLE_NULL;
@@ -3179,6 +3190,7 @@ struct cache_whandle cache_reserve_with(struct cache *cache, const struct cache_
 	 * starting together may both proceed, and the insertion below decides
 	 * whether a slot is left.
 	 */
+retry:
 	n_free = 0;
 	ht_iter_init(&it, cache);
 	while ((slotp = ht_iter_next(&it, &key->hash)) != NULL) {
@@ -3190,6 +3202,15 @@ struct cache_whandle cache_reserve_with(struct cache *cache, const struct cache_
 			_HA_ATOMIC_INC(&cache->stats.reserve_inflight);
 			return CACHE_WHANDLE_NULL;
 		}
+	}
+	if (n_free == 0 && !expired) {
+		/* Expired entries may hold the slots. Nothing else removes
+		 * them while the pool still has free segments.
+		 */
+		cache_reclaim_init(&rc, 0);
+		ttl_buckets_expire(cache, &rc);
+		expired = 1;
+		goto retry;
 	}
 	if (n_free == 0) {
 		_HA_ATOMIC_INC(&cache->stats.publish_fails);
