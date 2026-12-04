@@ -2215,12 +2215,29 @@ static seg_id_t seg_prv_victim(struct cache *cache, struct ttl_bucket *ttlb,
 #define CACHE_SHARED_AGE_DIV 2
 
 /* Return what <l> competes with when a list is elected for eviction, the
- * largest winning: the list's retention time in seconds. That is how long a
- * segment stays in <l> on average: the segments held divided by those appended
- * per second. Unlike the age of the head, it does not depend on which segments
- * a merge retains or an eviction spares. <shared> tells a shared list from a
- * private one. Without a measurable rate, the age of candidate <seg> stands
- * in. The caller holds the lock of the list's bucket.
+ * largest winning: the list's retention time in seconds. It estimates the age
+ * of the list's oldest segment. Segments are appended at the tail and mostly
+ * leave from the head, so the list holds what was appended since its head was.
+ * At a steady rate, the segments held divided by those appended per second is
+ * thus the age of the head: a list holding 1000 segments and receiving 100 per
+ * second took 10 seconds to fill, so its head is 10 seconds old. Evicting from
+ * the list with the largest retention time removes the oldest content of the
+ * cache, and all lists end up keeping theirs equally long.
+ *
+ * The age of the head itself would give worse results, for two reasons:
+ *
+ * - It is known in whole seconds. When the cache turns over in a few seconds
+ *   or less, most lists compare equal. Evictions then stop following the age,
+ *   and lists keep their content for unequal times.
+ * - A list does not release its content strictly in order of age. A merge
+ *   keeps the records hit most under the creation time of their oldest
+ *   source, and an eviction spares the chains that were hit. The head of a
+ *   list that keeps popular content thus looks old, and the list would lose
+ *   memory for keeping it.
+ *
+ * <shared> tells a shared list from a private one. Without a measurable rate,
+ * the age of candidate <seg> stands in. The caller holds the lock of the
+ * list's bucket.
  */
 static double seg_list_elect_age(struct seg_list *l, int shared, const struct seg *seg)
 {
@@ -2777,7 +2794,7 @@ struct cache_rhandle cache_lookup(struct cache *cache, struct cache_key *k)
 			continue;
 		}
 
-		/* Bump the frequency counter: exactly up to 16, then with
+		/* Bump the frequency counter: exactly up to 17, then with
 		 * probability 1/count so hot entries stop rewriting their
 		 * slot. A lost CAS is not retried; the counter is approximate.
 		 */
