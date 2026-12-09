@@ -244,6 +244,7 @@ BUG_ON_STATIC(CACHE_SEG_MAX_SIZE !=
 struct seg {
 	uint32_t write_off;      /* Current write offset */
 	uint32_t n_chain;        /* Chain length, recorded in the head segment */
+	seg_id_t tail_id;        /* Chain tail, recorded in the head segment */
 	uint32_t live_bytes;     /* Indexed bytes (shared segments only) */
 	uint32_t n_live;         /* Indexed entries (shared segments only) */
 	uint32_t create_ts;      /* Creation timestamp */
@@ -756,12 +757,14 @@ static inline seg_id_t seg_chain_nth(const struct cache *cache, seg_id_t seg_id,
 	return seg_id;
 }
 
-static inline void seg_reinit(struct seg *seg)
+static inline void seg_reinit(struct cache *cache, seg_id_t seg_id)
 {
+	struct seg *seg = &cache->segments[seg_id];
 	uint32_t gen = SEG_STATE_GEN(_HA_ATOMIC_LOAD(&seg->state_gen));
 
 	seg->write_off = 0;
 	seg->n_chain = 1;
+	seg->tail_id = seg_id;
 	seg->create_ts = date.tv_sec;
 	seg->flags = 0;
 	seg->merge_claimed = 0;
@@ -808,37 +811,38 @@ static inline seg_id_t seg_free_pop(struct cache *cache, unsigned int n_segs, in
 	return first_seg_id;
 }
 
-/* Put a segment back on the free-list (which can be a chain). */
-static inline void seg_free_push(struct cache *cache, seg_id_t seg_id)
+/* Put the chain of <n_segs> segments going from <first_id> to <last_id> back on
+ * the free-list. Only these two segments are accessed.
+ */
+static inline void seg_free_push_chain(struct cache *cache, seg_id_t first_id,
+                                       seg_id_t last_id, unsigned int n_segs)
 {
-	seg_id_t first_seg_id, last_seg_id;
-	unsigned int n_segs;
-	struct seg *last;
-
-	BUG_ON(seg_id == CACHE_SEG_NONE);
-
-	n_segs = 0;
-	first_seg_id = seg_id;
-	do {
-		struct seg *seg = &cache->segments[seg_id];
-		uint32_t gen = SEG_STATE_GEN(_HA_ATOMIC_LOAD(&seg->state_gen));
-
-		n_segs++;
-		/* It's not actually required to set the state back to
-		 * SEG_S_FREE for correctness, but it is useful for debugging.
-		 */
-		_HA_ATOMIC_STORE(&seg->state_gen, SEG_STATE_MAKE(gen, SEG_S_FREE));
-		last_seg_id = seg_id;
-		seg_id = seg->next_chain_id;
-	} while (seg_id != CACHE_SEG_NONE);
-
-	last = &cache->segments[last_seg_id];
+	struct seg *last = &cache->segments[last_id];
 
 	HA_SPIN_LOCK(CACHE_LOCK, &cache->pool_lock);
 	last->next_chain_id = cache->free_seg_id;
-	cache->free_seg_id = first_seg_id;
+	cache->free_seg_id = first_id;
 	_HA_ATOMIC_ADD(&cache->n_free, n_segs);
 	HA_SPIN_UNLOCK(CACHE_LOCK, &cache->pool_lock);
+}
+
+/* Put head segment <seg_id> back on the free-list with its whole chain. */
+static inline void seg_free_push(struct cache *cache, seg_id_t seg_id)
+{
+	struct seg *seg;
+	uint32_t gen;
+
+	BUG_ON(seg_id == CACHE_SEG_NONE);
+
+	seg = &cache->segments[seg_id];
+	gen = SEG_STATE_GEN(_HA_ATOMIC_LOAD(&seg->state_gen));
+
+	/* It's not actually required to set the state back to SEG_S_FREE for
+	 * correctness, but it is useful for debugging. The other segments of
+	 * the chain never left this state.
+	 */
+	_HA_ATOMIC_STORE(&seg->state_gen, SEG_STATE_MAKE(gen, SEG_S_FREE));
+	seg_free_push_chain(cache, seg_id, seg->tail_id, seg->n_chain);
 }
 
 /* Given <data_off>, which is an offset into a record's data, set <seg_idx> to
@@ -1809,7 +1813,7 @@ static struct cache_whandle ttl_bucket_reserve(struct cache *cache, struct ttl_b
 
 		/* Link the new segment in the TTL bucket. */
 		seg = &cache->segments[seg_id];
-		seg_reinit(seg);
+		seg_reinit(cache, seg_id);
 		seg->ttl_bucket = ttl_bucket_get_id(cache, ttlb);
 		if (private) {
 			/* Private chains join the bucket's list at publish
@@ -2376,7 +2380,7 @@ static enum cache_reclaim_status ttl_bucket_merge(struct cache *cache,
 	}
 	HA_ATOMIC_UPDATE_MAX(&cache->stats.merges_inflight_max,
 	                     _HA_ATOMIC_ADD_FETCH(&cache->merges_inflight, 1));
-	seg_reinit(&cache->segments[dst_id]);
+	seg_reinit(cache, dst_id);
 
 	n = seg_merge_claim(cache, ttlb, head_id, srcs);
 	empty = _HA_ATOMIC_LOAD(&cache->merge_empty);
@@ -3076,9 +3080,9 @@ static int cache_make_room(struct cache *cache, struct cache_whandle *h, size_t 
 {
 	struct cache_record *rec = CACHE_HANDLE_REC(cache, h);
 	struct seg *head = &cache->segments[h->seg_id];
-	struct seg *tail, *last;
+	struct seg *last;
 	struct cache_reclaim_ctx rc;
-	seg_id_t seg_id, first_id;
+	seg_id_t seg_id, first_id, last_id;
 	unsigned int n_segs, n_left;
 	size_t chain_cap;
 
@@ -3107,6 +3111,7 @@ static int cache_make_room(struct cache *cache, struct cache_whandle *h, size_t 
 	 */
 	n_segs = cache_seg_count(cache, len - (chain_cap - h->data_off));
 	first_id = CACHE_SEG_NONE;
+	last_id = CACHE_SEG_NONE;
 	last = NULL;
 	n_left = n_segs;
 	while (n_left > 0) {
@@ -3114,7 +3119,8 @@ static int cache_make_room(struct cache *cache, struct cache_whandle *h, size_t 
 		while ((seg_id = seg_free_pop(cache, n_left, 0)) == CACHE_SEG_NONE) {
 			if (cache_reclaim_try(cache, &rc) == CACHE_RECLAIM_GIVEUP) {
 				if (first_id != CACHE_SEG_NONE)
-					seg_free_push(cache, first_id);
+					seg_free_push_chain(cache, first_id, last_id,
+					                    n_segs - n_left);
 				return -1;
 			}
 		}
@@ -3126,6 +3132,7 @@ static int cache_make_room(struct cache *cache, struct cache_whandle *h, size_t 
 
 		/* Count each segment the pool supplied. */
 		do {
+			last_id = seg_id;
 			last = &cache->segments[seg_id];
 			seg_id = last->next_chain_id;
 			n_left--;
@@ -3133,23 +3140,13 @@ static int cache_make_room(struct cache *cache, struct cache_whandle *h, size_t 
 	}
 
 	/* If the last write completely filled the chain, h->cur_seg_id is
-	 * CACHE_SEG_NONE, so we walk the chain to find back its last segment.
+	 * CACHE_SEG_NONE: the next bytes go to the first new segment.
 	 */
-	if (h->cur_seg_id == CACHE_SEG_NONE) {
-		seg_id = seg_chain_nth(cache, h->seg_id, head->n_chain - 1);
+	if (h->cur_seg_id == CACHE_SEG_NONE)
 		h->cur_seg_id = first_id;
-	} else
-		seg_id = h->cur_seg_id;
-	tail = &cache->segments[seg_id];
 
-	/* This loop only iterates for a misbehaving writer: one that got room
-	 * from cache_reserve_with() and did not write the bytes it announced
-	 * before a larger write. Otherwise the segment being written is
-	 * already the last one.
-	 */
-	while (tail->next_chain_id != CACHE_SEG_NONE)
-		tail = &cache->segments[tail->next_chain_id];
-	tail->next_chain_id = first_id;
+	cache->segments[head->tail_id].next_chain_id = first_id;
+	head->tail_id = last_id;
 
 	if (head->flags & SEG_F_NO_LEN)
 		rec->rec_len += (size_t)n_segs * cache->cfg.seg_size;
