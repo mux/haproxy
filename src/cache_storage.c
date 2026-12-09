@@ -350,8 +350,7 @@ struct cache {
 	struct seg *segments;           /* Segment descriptor table */
 	struct ttl_bucket *ttl_buckets; /* TTL buckets for writes */
 	unsigned long ttl_used[CACHE_TTL_N_BUCKETS / LONGBITS]; /* TTL buckets holding segments */
-	__decl_thread(HA_SPINLOCK_T pool_lock); /* Lock for the pool of free segments */
-	seg_id_t free_seg_id;           /* Free-list of segments */
+	uint64_t free_head;             /* Free-list of segments: SEG_FREE_HEAD() */
 	unsigned int n_free;            /* Number of free segments in the pool */
 	uint64_t merge_empty;           /* Merges that retained nothing */
 	uint64_t merge_success;         /* Merges that retained something */
@@ -773,57 +772,92 @@ static inline void seg_reinit(struct cache *cache, seg_id_t seg_id)
 	_HA_ATOMIC_STORE(&seg->state_gen, SEG_STATE_MAKE(gen + 1, SEG_S_LIVE));
 }
 
+/* The free-list is a lock-free stack of segments linked by next_chain_id. Its
+ * head holds the ID of the first segment and a tag that every push and pop
+ * increments, so that a head read earlier never compares equal to the current
+ * one once the list has changed, even if the same segment is first again. The
+ * tag wraps after 2^32 changes: being fooled would take a stall spanning an
+ * exact multiple of them.
+ *
+ * Segments are counted in n_free after they are linked, and claimed there
+ * before they are taken. The list thus always holds at least the segments
+ * counted plus those claimed, and a claimed segment is always found.
+ */
+#define SEG_FREE_HEAD(tag, id)  (((uint64_t)(tag) << 32) | (uint32_t)(id))
+#define SEG_FREE_HEAD_ID(head)  ((seg_id_t)(uint32_t)(head))
+#define SEG_FREE_HEAD_TAG(head) ((uint32_t)((head) >> 32))
+
 /* Grab up to <n_segs> segments from the free-list, linked as a chain. The pool
  * may supply fewer. Only a caller setting <reserve> may take the reserved
  * segments.
+ *
+ * Callers ask for one segment, or for those the next write needs. The HTTP
+ * cache never writes more than about tune.bufsize at once. The walk below is
+ * thus short whatever the size of the cache, depending on the segment size:
+ * about 4 segments of 4096 bytes, the smallest automatic size, with the
+ * default tune.bufsize.
  */
 static inline seg_id_t seg_free_pop(struct cache *cache, unsigned int n_segs, int reserve)
 {
-	seg_id_t first_seg_id, seg_id;
-	unsigned int n_avail, n_left;
-	struct seg *seg;
+	seg_id_t first_id, last_id, next_id;
+	unsigned int n_avail, n_kept, n_take, i;
+	uint64_t head;
 
 	BUG_ON(n_segs == 0);
 
-	HA_SPIN_LOCK(CACHE_LOCK, &cache->pool_lock);
-	n_avail = _HA_ATOMIC_LOAD(&cache->n_free);
+	n_kept = 0;
 	if (!reserve)
-		n_avail -= MIN(n_avail, cache->cfg.n_reserved);
-	if (n_segs > n_avail)
-		n_segs = n_avail;
-	if (n_segs == 0) {
-		HA_SPIN_UNLOCK(CACHE_LOCK, &cache->pool_lock);
-		return CACHE_SEG_NONE;
-	}
-	first_seg_id = cache->free_seg_id;
-	seg_id = first_seg_id;
-	n_left = n_segs;
-	while (n_left > 0) {
-		seg = &cache->segments[seg_id];
-		seg_id = seg->next_chain_id;
-		n_left--;
-	}
-	_HA_ATOMIC_SUB(&cache->n_free, n_segs);
-	cache->free_seg_id = seg->next_chain_id;
-	HA_SPIN_UNLOCK(CACHE_LOCK, &cache->pool_lock);
-	seg->next_chain_id = CACHE_SEG_NONE;
+		n_kept = cache->cfg.n_reserved;
 
-	return first_seg_id;
+	n_avail = HA_ATOMIC_LOAD(&cache->n_free);
+	do {
+		if (n_avail <= n_kept)
+			return CACHE_SEG_NONE;
+		n_take = MIN(n_segs, n_avail - n_kept);
+	} while (!HA_ATOMIC_CAS(&cache->n_free, &n_avail, n_avail - n_take));
+
+	/* Find the last of the first <n_take> segments, then detach them. A
+	 * segment's link only changes while it is out of the list. When the
+	 * CAS succeeds, the list did not change since the head was read, so
+	 * the links followed were its own. A link ending early was read from
+	 * a segment taken meanwhile.
+	 */
+	head = HA_ATOMIC_LOAD(&cache->free_head);
+	while (1) {
+		first_id = SEG_FREE_HEAD_ID(head);
+		last_id = first_id;
+		for (i = 1; i < n_take && last_id != CACHE_SEG_NONE; i++)
+			last_id = _HA_ATOMIC_LOAD(&cache->segments[last_id].next_chain_id);
+		if (last_id == CACHE_SEG_NONE) {
+			__ha_cpu_relax();
+			head = HA_ATOMIC_LOAD(&cache->free_head);
+			continue;
+		}
+		next_id = _HA_ATOMIC_LOAD(&cache->segments[last_id].next_chain_id);
+		if (HA_ATOMIC_CAS(&cache->free_head, &head,
+		                  SEG_FREE_HEAD(SEG_FREE_HEAD_TAG(head) + 1, next_id)))
+			break;
+	}
+	_HA_ATOMIC_STORE(&cache->segments[last_id].next_chain_id, CACHE_SEG_NONE);
+
+	return first_id;
 }
 
 /* Put the chain of <n_segs> segments going from <first_id> to <last_id> back on
- * the free-list. Only these two segments are accessed.
+ * the free-list. Only the last segment is accessed.
  */
 static inline void seg_free_push_chain(struct cache *cache, seg_id_t first_id,
                                        seg_id_t last_id, unsigned int n_segs)
 {
 	struct seg *last = &cache->segments[last_id];
+	uint64_t head;
 
-	HA_SPIN_LOCK(CACHE_LOCK, &cache->pool_lock);
-	last->next_chain_id = cache->free_seg_id;
-	cache->free_seg_id = first_id;
-	_HA_ATOMIC_ADD(&cache->n_free, n_segs);
-	HA_SPIN_UNLOCK(CACHE_LOCK, &cache->pool_lock);
+	head = HA_ATOMIC_LOAD(&cache->free_head);
+	do {
+		_HA_ATOMIC_STORE(&last->next_chain_id, SEG_FREE_HEAD_ID(head));
+	} while (!HA_ATOMIC_CAS(&cache->free_head, &head,
+	                        SEG_FREE_HEAD(SEG_FREE_HEAD_TAG(head) + 1, first_id)));
+	HA_ATOMIC_ADD(&cache->n_free, n_segs);
 }
 
 /* Put head segment <seg_id> back on the free-list with its whole chain. */
@@ -1418,7 +1452,9 @@ static inline enum seg_reclaim_status seg_drain(struct cache *cache, seg_id_t se
 	 * the read refcount.
 	 */
 	if (HA_ATOMIC_LOAD_SEQ_CST(&seg->r_refcount) == 0) {
-		/* Relaxed store is fine because of the free-list lock. */
+		/* Relaxed store is fine because of the CAS that pushes the
+		 * segment on the free-list.
+		 */
 		_HA_ATOMIC_STORE(&seg->state_gen,
 		                 SEG_STATE_MAKE(gen, SEG_S_FREE));
 		/* We saw that r_refcount is 0 here, so we know that there are
@@ -1997,9 +2033,8 @@ struct cache *cache_new(const struct cache_config *ucfg, uint flags,
 			seg->next_chain_id = seg_id + 1;
 		seg->state_gen = SEG_STATE_MAKE(0, SEG_S_FREE);
 	}
-	cache->free_seg_id = 0;
+	cache->free_head = SEG_FREE_HEAD(0, 0);
 	cache->n_free = cache->n_segs;
-	HA_SPIN_INIT(&cache->pool_lock);
 
 	/* Allocate and initialize the TTL buckets. */
 	cache->ttl_buckets = calloc(CACHE_TTL_N_BUCKETS, sizeof(struct ttl_bucket));
@@ -3130,7 +3165,7 @@ static int cache_make_room(struct cache *cache, struct cache_whandle *h, size_t 
 		}
 		cache_reclaim_done(cache, &rc);
 		if (last)
-			last->next_chain_id = seg_id;
+			_HA_ATOMIC_STORE(&last->next_chain_id, seg_id);
 		else
 			first_id = seg_id;
 
@@ -3149,7 +3184,7 @@ static int cache_make_room(struct cache *cache, struct cache_whandle *h, size_t 
 	if (h->cur_seg_id == CACHE_SEG_NONE)
 		h->cur_seg_id = first_id;
 
-	cache->segments[head->tail_id].next_chain_id = first_id;
+	_HA_ATOMIC_STORE(&cache->segments[head->tail_id].next_chain_id, first_id);
 	head->tail_id = last_id;
 
 	if (head->flags & SEG_F_NO_LEN)

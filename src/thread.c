@@ -504,7 +504,6 @@ const char *lock_label(enum lock_label label)
 	case IDLE_CONNS_LOCK:      return "IDLE_CONNS";
 	case OCSP_LOCK:            return "OCSP";
 	case QC_CID_LOCK:          return "QC_CID";
-	case CACHE_LOCK:           return "CACHE";
 	case CACHE_TTLB_LOCK:      return "CACHE_TTLB";
 	case CACHE_VARY_LOCK:      return "CACHE_VARY";
 	case GUID_LOCK:            return "GUID";
