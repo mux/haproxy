@@ -1786,14 +1786,16 @@ static struct cache_whandle ttl_bucket_reserve(struct cache *cache, struct ttl_b
 	BUG_ON((size > 0 && size <= sizeof(struct cache_record)) ||
 	       size & (CACHE_OFF_ALIGN - 1));
 
-	HA_SPIN_LOCK(CACHE_TTLB_LOCK, &ttlb->lock);
-	if (!private)
+	if (!private) {
+		HA_SPIN_LOCK(CACHE_TTLB_LOCK, &ttlb->lock);
 		seg_id = seg_list_last(&ttlb->segs);
-	else
+	} else {
 		/* When size is 0 or we need more than one segment, we have
-		 * to use private segments for the reservation.
+		 * to use private segments for the reservation. It involves
+		 * nothing of the bucket, so its lock is not taken.
 		 */
 		seg_id = CACHE_SEG_NONE;
+	}
 
 	/* Check if the tail segment exists and has enough room. */
 	if (seg_id == CACHE_SEG_NONE || cache->segments[seg_id].merge_claimed ||
@@ -1807,7 +1809,8 @@ static struct cache_whandle ttl_bucket_reserve(struct cache *cache, struct ttl_b
 		/* Get a free segment if possible. */
 		seg_id = seg_free_pop(cache, 1, 0);
 		if (seg_id == CACHE_SEG_NONE) {
-			HA_SPIN_UNLOCK(CACHE_TTLB_LOCK, &ttlb->lock);
+			if (!private)
+				HA_SPIN_UNLOCK(CACHE_TTLB_LOCK, &ttlb->lock);
 			return CACHE_WHANDLE_NULL;
 		}
 
@@ -1832,7 +1835,8 @@ static struct cache_whandle ttl_bucket_reserve(struct cache *cache, struct ttl_b
 	off = seg->write_off;
 	seg->write_off += MIN(cache->cfg.seg_size - off, size);
 	seg_write_pin(seg);
-	HA_SPIN_UNLOCK(CACHE_TTLB_LOCK, &ttlb->lock);
+	if (!private)
+		HA_SPIN_UNLOCK(CACHE_TTLB_LOCK, &ttlb->lock);
 
 	h.seg_id = seg_id;
 	h.cur_seg_id = seg_id;
