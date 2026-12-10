@@ -38,7 +38,6 @@ haproxy h1 -conf {
     cache budget
         total-max-size 1
         mean-object-size 256
-        segment-max-entries 16
         max-object-size 4000
         reserved-segments 0
 } -start

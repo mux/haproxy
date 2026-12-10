@@ -25,8 +25,8 @@ they are called out throughout.
 - **Bounded memory.** The cache lives within a fixed, operator-configured budget
   and stays inside it by construction: a fixed arena, bounded index and
   metadata, and eviction to hold the line. Per-entry overhead is a small,
-  predictable fraction, and the segment size is auto-tuned (below) to keep
-  internal waste low.
+  predictable fraction, and segments are small (below) to keep internal waste
+  low.
 - **Constraint: never block the event loop.** HAProxy is event-driven, so
   stalling a thread -- even briefly on a spinlock waiting for slow I/O -- stalls
   every connection it owns.
@@ -44,24 +44,11 @@ yet known when their space is reserved, and entries too large for a single
 segment, instead get segments of their own; both cases are covered under
 *Private segments* below.
 
-The segment size is derived, not configured directly: `mean-object-size`,
-`segment-max-entries` and `total-max-size` determine it, and the product of the
-first two is what selects the upper bound. Sizing targets 2048 segments, with a
-lower target of 16 mean-sized objects per segment and at least 16 segments when
-possible. It caps size at `segment-max-entries` (256 by default) times
-`mean-object-size`, then rounds down to a power of two. Sizes that would leave a
-segment below 4096 bytes, or below the size needed to fit the index's segment-ID
-field, are raised instead. The hard ceiling is 8 MB, set by the slot layout: a
-slot encodes a record's offset within its segment in 20 bits of 8-byte units, so
-a larger `segment-max-entries` can reach it but no setting can exceed it.
-
-This entry target limits segment-granularity work, not the actual number of
-physical records: the configured mean is only an estimate, dead records still
-cost work, and merging can traverse several source segments. Expiration,
-eviction and merging all walk records without the bucket lock. A conservative
-index estimate can also select smaller-than-desirable segments for large
-responses. Raising `mean-object-size` or `segment-max-entries` widens that
-ceiling; changing the entry target leaves index sizing alone.
+The segment size is 4096 bytes unless `segment-size` sets another. A slot
+addresses 2^24 segments, so by default a cache above 64 GB gets the smallest
+power of two that keeps the segment count within that. The hard ceiling is 8 MB,
+set by the slot layout: a slot encodes a record's offset within its segment in
+20 bits of 8-byte units.
 
 This log-structured shape is the core idea taken from Segcache. Its consequences
 -- no in-place mutation and segment-granularity reclaim and relocation -- drive
