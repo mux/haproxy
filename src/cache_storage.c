@@ -566,6 +566,32 @@ static inline unsigned int ttl_used_next(const struct cache *cache, unsigned int
 	return w * LONGBITS + my_ffsl(bits) - 1;
 }
 
+/* Return a TTL bucket drawn at random among those in use, or 0 if there is
+ * none.
+ */
+static inline unsigned int ttl_used_random(const struct cache *cache)
+{
+	unsigned long bits[CACHE_TTL_N_BUCKETS / LONGBITS];
+	unsigned int w, n, r;
+
+	n = 0;
+	for (w = 0; w < CACHE_TTL_N_BUCKETS / LONGBITS; w++) {
+		bits[w] = _HA_ATOMIC_LOAD(&cache->ttl_used[w]);
+		n += my_popcountl(bits[w]);
+	}
+	if (n == 0)
+		return 0;
+
+	r = statistical_prng_range(n);
+	for (w = 0; r >= my_popcountl(bits[w]); w++)
+		r -= my_popcountl(bits[w]);
+
+	/* Drop the <r> lowest bits set. */
+	while (r-- > 0)
+		bits[w] &= bits[w] - 1;
+	return w * LONGBITS + my_ffsl(bits[w]) - 1;
+}
+
 /* A scan visits the TTL buckets from <off> on and wraps, so that the bucket
  * of rank <i> is (<off> + <i>) modulo CACHE_TTL_N_BUCKETS. Return the rank of
  * the first bucket in use from rank <i> on, or CACHE_TTL_N_BUCKETS if there
@@ -2521,12 +2547,12 @@ static enum cache_reclaim_status cache_reclaim(struct cache *cache,
 	best_list = NULL;		/* Quiet GCC */
 	seen = 0;
 
-	/* Start the scan at a random offset. This is mostly useful when
-	 * several lists are tied. Concurrent reclaimers then elect
-	 * different victims instead of all racing for the first-scanned
+	/* Start the scan at a bucket drawn among those in use. This is mostly
+	 * useful when several lists are tied. Concurrent reclaimers then
+	 * elect different victims instead of all racing for the first-scanned
 	 * one.
 	 */
-	scan_off = statistical_prng() & (CACHE_TTL_N_BUCKETS - 1);
+	scan_off = ttl_used_random(cache);
 	for (i = ttl_used_first(cache, scan_off, 0); i < CACHE_TTL_N_BUCKETS;
 	     i = ttl_used_first(cache, scan_off, i + 1)) {
 		struct seg_list *lists[2];
