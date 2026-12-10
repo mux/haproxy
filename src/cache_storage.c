@@ -787,9 +787,10 @@ static inline void seg_reinit(struct cache *cache, seg_id_t seg_id)
 #define SEG_FREE_HEAD_ID(head)  ((seg_id_t)(uint32_t)(head))
 #define SEG_FREE_HEAD_TAG(head) ((uint32_t)((head) >> 32))
 
-/* Grab up to <n_segs> segments from the free-list, linked as a chain. The pool
- * may supply fewer. Only a caller setting <reserve> may take the reserved
- * segments.
+/* Grab up to <n_segs> segments from the free-list, linked as a chain going
+ * from <first> to <last>. <last> may be NULL. The pool may supply fewer: their
+ * number is returned, 0 when it has none. Only a caller setting <reserve> may
+ * take the reserved segments.
  *
  * Callers ask for one segment, or for those the next write needs. The HTTP
  * cache never writes more than about tune.bufsize at once. The walk below is
@@ -797,7 +798,8 @@ static inline void seg_reinit(struct cache *cache, seg_id_t seg_id)
  * about 4 segments of 4096 bytes, the smallest automatic size, with the
  * default tune.bufsize.
  */
-static inline seg_id_t seg_free_pop(struct cache *cache, unsigned int n_segs, int reserve)
+static inline unsigned int seg_free_pop(struct cache *cache, unsigned int n_segs, int reserve,
+                                        seg_id_t *first, seg_id_t *last)
 {
 	seg_id_t first_id, last_id, next_id;
 	unsigned int n_avail, n_kept, n_take, i;
@@ -812,7 +814,7 @@ static inline seg_id_t seg_free_pop(struct cache *cache, unsigned int n_segs, in
 	n_avail = HA_ATOMIC_LOAD(&cache->n_free);
 	do {
 		if (n_avail <= n_kept)
-			return CACHE_SEG_NONE;
+			return 0;
 		n_take = MIN(n_segs, n_avail - n_kept);
 	} while (!HA_ATOMIC_CAS(&cache->n_free, &n_avail, n_avail - n_take));
 
@@ -840,7 +842,10 @@ static inline seg_id_t seg_free_pop(struct cache *cache, unsigned int n_segs, in
 	}
 	_HA_ATOMIC_STORE(&cache->segments[last_id].next_chain_id, CACHE_SEG_NONE);
 
-	return first_id;
+	*first = first_id;
+	if (last != NULL)
+		*last = last_id;
+	return n_take;
 }
 
 /* Put the chain of <n_segs> segments going from <first_id> to <last_id> back on
@@ -1801,16 +1806,17 @@ static inline uint16_t ttl_bucket_get_id(const struct cache *cache, const struct
 }
 
 /* Reserve <size> bytes in a TTL bucket's tail segment, or in a fresh segment
- * from the free pool. An entry larger than a segment gets only its first one
+ * from the free pool. An entry larger than a segment gets up to <n_segs>
  * here; cache_make_room() grows its chain. Returns a null handle
  * when no segment is available; the caller decides whether to reclaim and
  * retry.
  */
-static struct cache_whandle ttl_bucket_reserve(struct cache *cache, struct ttl_bucket *ttlb, size_t size)
+static struct cache_whandle ttl_bucket_reserve(struct cache *cache, struct ttl_bucket *ttlb,
+                                               size_t size, unsigned int n_segs)
 {
 	struct cache_whandle h;
 	struct seg *seg;
-	seg_id_t seg_id;
+	seg_id_t seg_id, last_id;
 	uint32_t off;
 	int private;
 
@@ -1825,6 +1831,7 @@ static struct cache_whandle ttl_bucket_reserve(struct cache *cache, struct ttl_b
 	if (!private) {
 		HA_SPIN_LOCK(CACHE_TTLB_LOCK, &ttlb->lock);
 		seg_id = seg_list_last(&ttlb->segs);
+		n_segs = 1;
 	} else {
 		/* When size is 0 or we need more than one segment, we have
 		 * to use private segments for the reservation. It involves
@@ -1843,8 +1850,8 @@ static struct cache_whandle ttl_bucket_reserve(struct cache *cache, struct ttl_b
 			seg_reclaim_dead(cache, ttlb, seg_id);
 
 		/* Get a free segment if possible. */
-		seg_id = seg_free_pop(cache, 1, 0);
-		if (seg_id == CACHE_SEG_NONE) {
+		n_segs = seg_free_pop(cache, n_segs, 0, &seg_id, &last_id);
+		if (n_segs == 0) {
 			if (!private)
 				HA_SPIN_UNLOCK(CACHE_TTLB_LOCK, &ttlb->lock);
 			return CACHE_WHANDLE_NULL;
@@ -1860,6 +1867,8 @@ static struct cache_whandle ttl_bucket_reserve(struct cache *cache, struct ttl_b
 			 * failure paths return them whole to the pool.
 			 */
 			seg->flags |= SEG_F_PRIVATE;
+			seg->n_chain = n_segs;
+			seg->tail_id = last_id;
 		} else
 			seg_list_append(cache, &ttlb->segs, seg_id);
 		if (size == 0)
@@ -2412,8 +2421,7 @@ static enum cache_reclaim_status ttl_bucket_merge(struct cache *cache,
 
 	if (cache_pool_covers(cache, rc))
 		return CACHE_RECLAIM_PROGRESS;
-	dst_id = seg_free_pop(cache, 1, 1);
-	if (dst_id == CACHE_SEG_NONE) {
+	if (seg_free_pop(cache, 1, 1, &dst_id, NULL) == 0) {
 		_HA_ATOMIC_INC(&cache->stats.merges_no_dst);
 		return ttl_bucket_evict(cache, ttlb, l, rc);
 	}
@@ -3119,10 +3127,9 @@ static int cache_make_room(struct cache *cache, struct cache_whandle *h, size_t 
 {
 	struct cache_record *rec = CACHE_HANDLE_REC(cache, h);
 	struct seg *head = &cache->segments[h->seg_id];
-	struct seg *last;
 	struct cache_reclaim_ctx rc;
-	seg_id_t seg_id, first_id, last_id;
-	unsigned int n_segs, n_left;
+	seg_id_t seg_id, end_id, first_id, last_id;
+	unsigned int n_segs, n_left, n;
 	size_t chain_cap;
 
 	if (len > cache->arena_len - sizeof(*rec) ||
@@ -3151,11 +3158,10 @@ static int cache_make_room(struct cache *cache, struct cache_whandle *h, size_t 
 	n_segs = cache_seg_count(cache, len - (chain_cap - h->data_off));
 	first_id = CACHE_SEG_NONE;
 	last_id = CACHE_SEG_NONE;
-	last = NULL;
 	n_left = n_segs;
 	while (n_left > 0) {
 		cache_reclaim_init(&rc, 1);
-		while ((seg_id = seg_free_pop(cache, n_left, 0)) == CACHE_SEG_NONE) {
+		while ((n = seg_free_pop(cache, n_left, 0, &seg_id, &end_id)) == 0) {
 			if (cache_reclaim_try(cache, &rc) == CACHE_RECLAIM_GIVEUP) {
 				if (first_id != CACHE_SEG_NONE)
 					seg_free_push_chain(cache, first_id, last_id,
@@ -3164,18 +3170,12 @@ static int cache_make_room(struct cache *cache, struct cache_whandle *h, size_t 
 			}
 		}
 		cache_reclaim_done(cache, &rc);
-		if (last)
-			_HA_ATOMIC_STORE(&last->next_chain_id, seg_id);
+		if (last_id != CACHE_SEG_NONE)
+			_HA_ATOMIC_STORE(&cache->segments[last_id].next_chain_id, seg_id);
 		else
 			first_id = seg_id;
-
-		/* Count each segment the pool supplied. */
-		do {
-			last_id = seg_id;
-			last = &cache->segments[seg_id];
-			seg_id = last->next_chain_id;
-			n_left--;
-		} while (seg_id != CACHE_SEG_NONE);
+		last_id = end_id;
+		n_left -= n;
 	}
 
 	/* If the last write completely filled the chain, h->cur_seg_id is
@@ -3203,7 +3203,7 @@ struct cache_whandle cache_reserve_with(struct cache *cache, const struct cache_
 	struct ht_iter it;
 	uint64_t *slotp, slot;
 	size_t total_len;
-	unsigned int n_free;
+	unsigned int n_free, n_segs;
 	uint32_t ttl;
 	int expired = 0;
 
@@ -3213,7 +3213,6 @@ struct cache_whandle cache_reserve_with(struct cache *cache, const struct cache_
 	if (data_len == 0) {
 		if (cache->flags & CACHE_F_REQUIRE_LEN)
 			return CACHE_WHANDLE_NULL;
-		data_len = cache->cfg.seg_size;
 		total_len = 0;
 	}
 	else {
@@ -3275,9 +3274,13 @@ retry:
 		ttl = CACHE_TTL_MAX;
 	ttlb = ttl_bucket_get(cache, ttl);
 
+	n_segs = 1;
+	if (!(cache->flags & CACHE_F_NO_JUMBO))
+		n_segs = cache_seg_count(cache, sizeof(struct cache_record) + ready_len);
+
 	cache_reclaim_init(&rc, 1);
 	while (1) {
-		h = ttl_bucket_reserve(cache, ttlb, total_len);
+		h = ttl_bucket_reserve(cache, ttlb, total_len, n_segs);
 		if (!CACHE_HANDLE_ERR(h))
 			break;
 
@@ -3288,6 +3291,9 @@ retry:
 	cache_reclaim_done(cache, &rc);
 
 	rec = CACHE_HANDLE_REC(cache, &h);
+	/* A record of unknown length covers its whole chain. */
+	if (total_len == 0)
+		data_len = (size_t)cache->segments[h.seg_id].n_chain * cache->cfg.seg_size;
 	rec->rec_len = data_len;
 	rec->expire = expire;
 	rec->hash = key->hash;
