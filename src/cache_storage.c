@@ -68,13 +68,11 @@ BUG_ON_STATIC(CACHE_TTL_MAX !=
 	(1 << (CACHE_TTL_GROUP_BITS + CACHE_TTL_FACTOR_BITS * (CACHE_TTL_GROUPS - 1))));
 
 /* Mean size of a stored entry (record header + HTTP headers + body), used
- * to size the hash index. The index provisions four slots per expected
- * object (see cache_index_init()), so store failures stay negligible until
- * the actual mean falls below about a third of this value. The default sits
- * at the small end of real-world means (~35 KB measured: a ~2.6 MB median
- * page over ~71 requests, HTTP Archive 2024) so that even small-object
- * workloads fit without tuning; the index then costs about 1% of the cache
- * size.
+ * to size the hash index. The index provisions eight slots per expected
+ * object (see cache_index_init()). The default sits at the small end of
+ * real-world means (~35 KB measured: a ~2.6 MB median page over ~71 requests,
+ * HTTP Archive 2024) so that even small-object workloads fit without tuning;
+ * the index then costs about 1.6% of the cache size.
  *
  * Can be overridden in cache_config.
  */
@@ -762,8 +760,8 @@ static inline void seg_reinit(struct cache *cache, seg_id_t seg_id)
  * Callers ask for one segment, or for those the next write needs. The HTTP
  * cache never writes more than about tune.bufsize at once. The walk below is
  * thus short whatever the size of the cache, depending on the segment size:
- * about 4 segments of 4096 bytes, the smallest automatic size, with the
- * default tune.bufsize.
+ * about 4 segments of 4096 bytes, the default size, with the default
+ * tune.bufsize.
  */
 static inline unsigned int seg_free_pop(struct cache *cache, unsigned int n_segs, int reserve,
                                         seg_id_t *first, seg_id_t *last)
@@ -1863,17 +1861,21 @@ static int cache_index_init(struct cache *cache, uint64_t total_size)
 	uint32_t n_buckets;
 	size_t size;
 
-	/* Two expected objects per bucket, which holds eight slots. Insert
+	/* One expected object per bucket, which holds eight slots. Insert
 	 * failures stay below noise up to ~60% slot load on this two-choice
-	 * index and cross 1% at ~75%; publish_fails counts the refusals.
+	 * index and cross 1% at ~75%; publish_fails counts the refusals. The
+	 * room left is needed: shared segments are kept CACHE_SHARED_AGE_DIV
+	 * times longer than private ones, so the cache holds up to that many
+	 * times the objects its mean stored size predicts, and their number
+	 * fluctuates.
 	 *
 	 * The count is clamped before pow2_up(), whose uint32 domain overflows
 	 * well within the 128 TB of arena that CACHE_MAX_TOTAL_SIZE permits:
-	 * from 16 TB at the default mean, 512 GB at the 128-byte minimum. 2^26
+	 * from 8 TB at the default mean, 256 GB at the 128-byte minimum. 2^26
 	 * buckets is 4 GB of index, and well below the 2^52 that two-choice
 	 * hashing tops out at here.
 	 */
-	n_buckets = pow2_up(MIN(1U << 26, MAX(1024, (total_size / cache->cfg.mean_obj_size) / 2)));
+	n_buckets = pow2_up(MIN(1U << 26, MAX(1024, total_size / cache->cfg.mean_obj_size)));
 	cache->index.n_buckets = n_buckets;
 	size = n_buckets * sizeof(struct ht_bucket);
 	if (size / sizeof(struct ht_bucket) != n_buckets)

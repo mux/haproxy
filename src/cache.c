@@ -1427,9 +1427,10 @@ enum act_return http_action_store_cache(struct act_rule *rule, struct proxy *px,
 		if (cache_extract_hints(htx, hint_buf) != 0) {
 			struct cache_whandle h;
 
-			h = cache_reserve(cache->early_hints, key, b_data(hint_buf),
-			                  date.tv_sec + CACHE_TTL_MAX);
+			h = cache_reserve_with(cache->early_hints, key, b_data(hint_buf),
+			                       b_data(hint_buf), date.tv_sec + CACHE_TTL_MAX);
 			if (!CACHE_HANDLE_ERR(h)) {
+				/* Cannot fail: the reservation made its room. */
 				cache_write(cache->early_hints, &h, b_orig(hint_buf),
 				            b_data(hint_buf));
 				cache_publish(cache->early_hints, &h);

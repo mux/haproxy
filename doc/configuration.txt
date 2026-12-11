@@ -21354,14 +21354,16 @@ max-secondary-entries <number>
   arena and index capacity. Vary processing must be enabled.
 
 mean-object-size <bytes>
-  Expected mean size of a cached object, headers included, used to size the
-  cache's fixed index at startup. Set it to the mean observed on your traffic;
-  the index provisions enough slots to tolerate a mean up to about three times
-  smaller than configured before new objects start being refused (the
-  "publish_fails" counter of "show cache stats" reveals such refusals). The
-  default is 4096, deliberately at the small end of real-world means so that
-  small-object workloads work without tuning; large-object workloads may raise
-  it to reclaim a fraction of a percent of memory. The minimum is 128.
+  Expected mean size of the stored responses, headers included, used to size
+  the cache's fixed index at startup. It is the mean over the responses the
+  cache stores, not over those it serves: a few large responses requested often
+  raise the latter well above it. A value set too high makes the index too
+  small, and new objects are then refused (the "publish_fails" counter of "show
+  cache stats" reveals such refusals). When in doubt, choose a lower value: it
+  only costs index memory, 64 bytes per expected object. The default is 4096,
+  deliberately at the small end of real-world means so that small-object
+  workloads work without tuning; large-object workloads may raise it to reclaim
+  about a percent of memory. The minimum is 128.
 
 reserved-segments <number>
   Define how many segments are kept aside for merge destinations, from 0 to

@@ -146,11 +146,10 @@ skips a store.
 The index itself is lock-free: slots are accessed only with atomics -- a lookup
 loads a slot atomically, and publish, delete, and expiry update slots with a
 compare-and-swap. The spinlocks in the engine guard segment bookkeeping: the
-TTL-bucket segment lists, byte reservation and free-segment pool. Index access
+TTL-bucket segment lists and byte reservation in shared segments. Index access
 requires no index lock. Reclamation unlinks a victim from its bucket list under
 the bucket lock, which keeps new writers out, then clears its slots without the
-lock: the orderings that protect readers below never depended on it. With the
-one exception below, reads never take a lock.
+lock: the orderings that protect readers below never depended on it.
 
 Reads take no lock at all. A reader pins the target segment (a reference count),
 re-reads the index slot to confirm nothing changed under it, then checks that
@@ -184,15 +183,23 @@ and a lost bump is dropped: the counter is approximate. A reader revalidating
 its pin ignores the counter bits, and the compare-and-swaps that clear or
 replace a slot retry while it still names the same record.
 
-One narrow exception keeps the no-lock claim honest: a segment reclaimed while
-readers still hold pins is *condemned* and handed to its last reader, whose
-release then completes the reclaim -- including a brief, bounded acquisition of
-the free-pool spinlock. This is the only lock any read path can ever touch; it
-is taken at most once per condemned segment, by one reader, and never makes a
-reader wait on other readers.
+A segment reclaimed while readers still hold pins is *condemned* and handed to
+its last reader, whose release then completes the reclaim by returning the
+segment to the pool of free segments. That takes no lock either.
+
+The pool is a lock-free stack of segments. Its head is a 64-bit word holding the
+ID of the first segment and a tag that every push and pop increments, so a
+compare-and-swap of the head fails once the list has changed, even if the same
+segment is first again. Free segments are also counted, and a taker claims the
+segments it needs in that count before it walks the list to detach them with a
+single compare-and-swap of the head. The count is what keeps the segments
+reserved for merges out of reach of ordinary stores, and an entry that needs
+several segments gets them in one operation.
 
 Writing an entry's content is lock-free as well; the only locked step in a store
-is reserving its space. Reserving holds the TTL-bucket spinlock just long enough
+is reserving its space in a shared segment, or linking its private segments
+(below) to their bucket's list when it is published: those are taken from the
+pool without a lock. Reserving holds the TTL-bucket spinlock just long enough
 to link a segment if needed and advance the write offset, then releases it. The
 byte copy that follows runs with no lock held, into a reserved, non-overlapping
 range guarded by a write pin -- a reference count, the write-side mirror of a
@@ -529,11 +536,11 @@ Private segments are also what makes entries larger than a segment possible.
 When a write runs past the end of a private entry's chain, the engine takes more
 segments from the free pool and splices them onto its tail. A **jumbo** entry is
 one that has grown this way: of unknown length, or of a known length exceeding a
-segment, which is reserved with its first segment only and grows the same way as
-its data arrives. Either way, it is a chain of segments private to that single
-entry. Growing one segment at a time gives each step the same budget, whatever
-the entry's size, at the cost of a store that may fail partway, its data already
-written.
+segment. Either way, it is a chain of segments private to that single entry. Its
+reservation takes the segments spanned by the bytes the caller already holds,
+and each write those it needs. An entry is thus never given segments ahead of
+its data, and each step has the same reclaim budget, whatever the entry's size,
+at the cost of a store that may fail partway, its data already written.
 
 That is a deliberate departure from both Segcache implementations, which simply
 refuse to cache an object larger than a segment. HTTP object sizes vary
@@ -544,10 +551,9 @@ reclaim cannot supply the segments, including temporary refusal while another
 merger is producing space.
 
 A chain costs contiguity: a jumbo entry's payload is no longer one contiguous
-run, so serving it means gathering across segments. A cache large enough to
-store jumbo entries also has large segments, so that cost is mostly amortized.
-The other cost is space, the tail of the last segment in the chain, treated
-under *Arena utilization* below.
+run, so serving it means gathering across segments. The other cost is space,
+the tail of the last segment in the chain, treated under *Arena utilization*
+below.
 
 Reading across a chain needs no validation of its own: a chain is reclaimed and
 freed as a unit through its head, so the reader's pin on the head covers every
@@ -627,16 +633,16 @@ key per directory mask the client fully accepts -- one or two probes in
 practice. A published anchor is never modified: a new mask is added by
 publishing a copy of the anchor with the mask appended, which supersedes the
 original under the primary key and keeps its generation, so the variants already
-stored stay reachable. A per-cache writer lock in `cache.c` serializes anchor
-lookup/update/publication against explicit invalidation and plain-response
-publication. It prevents an old copy from reinstating an invalidated generation
-and avoids lost concurrent mask additions. Readers never acquire it, and no
-origin or client streaming is performed under it. Plain-to-Vary creation removes
-the primary-key response; plain publication retires the Vary anchor. This is
-metadata-operation coordination, not a request-start invalidation epoch: a GET
-whose response arrives after an unsafe request can still establish a new family.
-Apache Traffic Server's per-URL alternate vectors are a peer precedent for this
-shape.
+stored stay reachable. Writer locks in `cache.c`, striped by primary key,
+serialize a key's anchor lookup/update/publication against its explicit
+invalidation and plain-response publication. They prevent an old copy from
+reinstating an invalidated generation and avoid lost concurrent mask additions.
+Readers never acquire them, and no origin or client streaming is performed under
+them. Plain-to-Vary creation removes the primary-key response; plain publication
+retires the Vary anchor. This is metadata-operation coordination, not a
+request-start invalidation epoch: a GET whose response arrives after an unsafe
+request can still establish a new family. Apache Traffic Server's per-URL
+alternate vectors are a peer precedent for this shape.
 
 None of the above needs anything from the engine: it is all composition.
 
