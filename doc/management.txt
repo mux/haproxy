@@ -3176,7 +3176,8 @@ show cache [stats]
      merges_no_dst             Reclaim attempts finding no merge destination:
                                FIFO if no merger is active, otherwise refusal;
                                check reserves and reader-held segments
-     merges_inflight_max       Most mergers holding a destination at once
+     merges_inflight_max       Most mergers holding a destination at once (the
+                               demand "reserved-segments" must cover)
      fifo_fallbacks            Whole segments evicted because they could not
                                be merged and no merger was active, or they
                                were about to expire

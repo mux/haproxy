@@ -21365,6 +21365,21 @@ mean-object-size <bytes>
   workloads work without tuning; large-object workloads may raise it to reclaim
   about a percent of memory. The minimum is 128.
 
+reserved-segments <number>
+  Define how many segments are kept aside for merge destinations, from 0 to
+  65535. Ordinary reservations will not consume these segments. The effective
+  default is min(nbthread, 4), additionally capped at roughly a 64th of the
+  cache's segment count (floored at one segment). The cap limits capacity
+  withheld from ordinary stores. The effective value is reported as "n_reserved"
+  by "show cache stats". Setting it too low can make merges fall back to
+  evicting whole segments, which shows up as a growing "merges_no_dst" counter.
+  A value of 0 does not disable merging. It only withholds nothing, so ordinary
+  reservations may occupy every free segment. A merge then takes whatever
+  segment is free at the moment it needs a destination; if the pool is empty by
+  then, that attempt falls back to whole-segment eviction. Merging therefore
+  becomes less likely, not impossible, and more dependent on other threads
+  releasing segments at the right time. This setting rarely needs changing.
+
 process-vary <on/off>
   Enable or disable the processing of the Vary header. When disabled, a response
   containing such a header will never be cached. When enabled, we need to
@@ -21393,10 +21408,10 @@ vary-cache-size <bytes>
 
   Anchors are fixed-size records stored in 4096-byte segments. Their index is
   sized independently for these small objects and consumes additional memory.
-  Segment merging is disabled for this store. The "segment-size" and
-  "mean-object-size" options configure only the response store. The anchor
-  cache appears as "<cache-name>-anchors" in "show cache" and "show cache
-  stats".
+  Segment merging is disabled for this store. The "segment-size",
+  "mean-object-size" and "reserved-segments" options configure only the
+  response store. The anchor cache appears as "<cache-name>-anchors" in "show
+  cache" and "show cache stats".
 
   An evicted anchor makes its URL's variants unreachable until new responses
   populate a new family. Increase this budget if the anchor store experiences
