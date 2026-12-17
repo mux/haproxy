@@ -21353,6 +21353,18 @@ max-secondary-entries <number>
   limit on variants differing in Origin or Referer; those remain bounded by
   arena and index capacity. Vary processing must be enabled.
 
+mean-object-size <bytes>
+  Expected mean size of the stored responses, headers included, used to size
+  the cache's fixed index at startup. It is the mean over the responses the
+  cache stores, not over those it serves: a few large responses requested often
+  raise the latter well above it. A value set too high makes the index too
+  small, and new objects are then refused (the "publish_fails" counter of "show
+  cache stats" reveals such refusals). When in doubt, choose a lower value: it
+  only costs index memory, 64 bytes per expected object. The default is 4096,
+  deliberately at the small end of real-world means so that small-object
+  workloads work without tuning; large-object workloads may raise it to reclaim
+  about a percent of memory. The minimum is 128.
+
 process-vary <on/off>
   Enable or disable the processing of the Vary header. When disabled, a response
   containing such a header will never be cached. When enabled, we need to
@@ -21381,9 +21393,10 @@ vary-cache-size <bytes>
 
   Anchors are fixed-size records stored in 4096-byte segments. Their index is
   sized independently for these small objects and consumes additional memory.
-  Segment merging is disabled for this store. The "segment-size" option
-  configures only the response store. The anchor cache appears as
-  "<cache-name>-anchors" in "show cache" and "show cache stats".
+  Segment merging is disabled for this store. The "segment-size" and
+  "mean-object-size" options configure only the response store. The anchor
+  cache appears as "<cache-name>-anchors" in "show cache" and "show cache
+  stats".
 
   An evicted anchor makes its URL's variants unreachable until new responses
   populate a new family. Increase this budget if the anchor store experiences
