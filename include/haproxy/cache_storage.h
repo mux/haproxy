@@ -65,6 +65,10 @@ struct cache_key {
 struct cache_config {
 	size_t max_obj_size;
 	size_t mean_obj_size;
+	/* Most entries the cache can hold, when the caller knows it: the index
+	 * is sized for that count, and mean_obj_size is not used.
+	 */
+	size_t idx_entries;
 	uint32_t seg_size;
 	/* Segments reserved for merge destinations. The effective default is
 	 * min(nbthread, 4), capped at max(1, n_segs/64) -- near 1.5% of the
@@ -262,7 +266,12 @@ void cache_expire(struct cache *c);
 void cache_get_stats(const struct cache *c, struct cache_stats *stats);
 
 /* Return the exact length of the entry's data. */
-size_t cache_entry_size(const struct cache *c, const struct cache_rhandle *h);
+size_t cache_entry_len(const struct cache *c, const struct cache_rhandle *h);
+
+/* Return the space an entry of <len> bytes takes in a segment, header and
+ * padding included.
+ */
+size_t cache_entry_space(size_t len);
 
 /* Return the entry's expiration date in wall clock time. */
 uint32_t cache_entry_expire(const struct cache *c, const struct cache_rhandle *h);

@@ -2255,7 +2255,7 @@ enum act_return http_action_req_cache_use(struct act_rule *rule, struct proxy *p
 		return ACT_RET_CONT;
 	}
 
-	entry_size = cache_entry_size(cache->store, &h);
+	entry_size = cache_entry_len(cache->store, &h);
 	cache_seek(cache->store, &h, sizeof(*res), SEEK_CUR);
 
 	/* This runs before any server assignment, so s->target holds no
@@ -2294,7 +2294,7 @@ miss:
 			CACHE_INC_STAT(px, s, cache_hint_hits);
 
 			hint_buf = get_trash_chunk();
-			entry_size = cache_entry_size(cache->early_hints, &h);
+			entry_size = cache_entry_len(cache->early_hints, &h);
 			if (entry_size <= b_size(hint_buf)) {
 				cache_read(cache->early_hints, &h, b_orig(hint_buf), entry_size);
 				hint_buf->data = entry_size;
@@ -2798,14 +2798,12 @@ int post_check_cache()
 		}
 		if (cache->store && (cache->flags & CACHE_CF_VARY_PROCESSING)) {
 			/* Fixed-size anchors never need jumbo or unknown-length
-			 * reservations. A 128-byte mean accounts for the storage header
-			 * without overprovisioning the index from the compact payload
-			 * alone. Use whole-segment eviction here, with no merge
-			 * reserve.
+			 * reservations, and the number of them a segment holds is
+			 * known: the index is sized for it. Use whole-segment eviction
+			 * here, with no merge reserve.
 			 */
 			struct cache_config vary_cfg = {
 				.max_obj_size = sizeof(struct cache_anchor),
-				.mean_obj_size = MAX(128, sizeof(struct cache_anchor)),
 				.seg_size = CACHE_VARY_SEG_SIZE
 			};
 			size_t size = cache->vary_anchors_size;
@@ -2817,6 +2815,9 @@ int post_check_cache()
 				size -= size % CACHE_VARY_SEG_SIZE;
 				cache->vary_anchors_size = size;
 			}
+			vary_cfg.idx_entries = size / CACHE_VARY_SEG_SIZE *
+			                       (CACHE_VARY_SEG_SIZE /
+			                        cache_entry_space(sizeof(struct cache_anchor)));
 			if (asprintf(&id, "%s-anchors", cache->id) > 0) {
 				cache->vary_anchors = cache_new(&vary_cfg,
 				                               CACHE_F_NO_JUMBO | CACHE_F_REQUIRE_LEN |
@@ -3429,7 +3430,7 @@ static int show_cache_cb(const struct cache *store, const struct cache_rhandle *
 
 	expire = cache_entry_expire(store, h);
 	if (expire > date.tv_sec) {
-		len = cache_entry_size(store, h);
+		len = cache_entry_len(store, h);
 		key = cache_entry_key(store, h);
 
 		buf = alloc_trash_chunk();

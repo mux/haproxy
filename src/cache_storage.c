@@ -1859,6 +1859,7 @@ static struct cache_whandle ttl_bucket_reserve(struct cache *cache, struct ttl_b
 static int cache_index_init(struct cache *cache, uint64_t total_size)
 {
 	uint32_t n_buckets;
+	uint64_t n;
 	size_t size;
 
 	/* One expected object per bucket, which holds eight slots. Insert
@@ -1867,7 +1868,8 @@ static int cache_index_init(struct cache *cache, uint64_t total_size)
 	 * room left is needed: shared segments are kept CACHE_SHARED_AGE_DIV
 	 * times longer than private ones, so the cache holds up to that many
 	 * times the objects its mean stored size predicts, and their number
-	 * fluctuates.
+	 * fluctuates. A count given by the caller is a maximum, and gets two
+	 * slots per entry: nothing is refused at half load.
 	 *
 	 * The count is clamped before pow2_up(), whose uint32 domain overflows
 	 * well within the 128 TB of arena that CACHE_MAX_TOTAL_SIZE permits:
@@ -1875,7 +1877,11 @@ static int cache_index_init(struct cache *cache, uint64_t total_size)
 	 * buckets is 4 GB of index, and well below the 2^52 that two-choice
 	 * hashing tops out at here.
 	 */
-	n_buckets = pow2_up(MIN(1U << 26, MAX(1024, total_size / cache->cfg.mean_obj_size)));
+	if (cache->cfg.idx_entries > 0)
+		n = cache->cfg.idx_entries / (CACHE_BUCKET_N_SLOT / 2);
+	else
+		n = total_size / cache->cfg.mean_obj_size;
+	n_buckets = pow2_up(MIN(1U << 26, MAX(1024, n)));
 	cache->index.n_buckets = n_buckets;
 	size = n_buckets * sizeof(struct ht_bucket);
 	if (size / sizeof(struct ht_bucket) != n_buckets)
@@ -3520,7 +3526,7 @@ void cache_get_stats(const struct cache *cache, struct cache_stats *stats)
 	stats->n_free = _HA_ATOMIC_LOAD(&cache->n_free);
 }
 
-size_t cache_entry_size(const struct cache *cache, const struct cache_rhandle *h)
+size_t cache_entry_len(const struct cache *cache, const struct cache_rhandle *h)
 {
 	struct cache_record *rec;
 
@@ -3528,6 +3534,11 @@ size_t cache_entry_size(const struct cache *cache, const struct cache_rhandle *h
 
 	rec = CACHE_HANDLE_REC(cache, h);
 	return CACHE_REC_CAPACITY(rec);
+}
+
+size_t cache_entry_space(size_t len)
+{
+	return CACHE_OFF_ALIGN_UP(len + sizeof(struct cache_record));
 }
 
 uint32_t cache_entry_expire(const struct cache *cache, const struct cache_rhandle *h)
